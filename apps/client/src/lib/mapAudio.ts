@@ -6,6 +6,7 @@
 // the only thing we add on top is per-shape storage (multiple parallel chains).
 
 import { audioContextManager } from "@/lib/audioContextManager";
+import { backgroundKeepalive } from "@/lib/backgroundKeepalive";
 import { distanceToShapeEdgeMeters } from "@/lib/geo";
 import {
   MAX_CACHED_MAP_BUFFERS,
@@ -15,8 +16,10 @@ import {
   type CachedShapeEntry,
   type PreloadCandidate,
 } from "@/lib/mapAudioCache";
+import type { Mp3TrackMeta } from "@/lib/mp3Parser";
+import { canStreamAudio, probeStreamableMp3, StreamingZonePlayer } from "@/lib/streamingZonePlayer";
 import { extractFileNameFromUrl } from "@/lib/utils";
-import { computeScheduleTiming, downloadBufferFromURL, useGlobalStore } from "@/store/global";
+import { computeScheduleTiming, downloadBufferFromURL, resolveAudioUrl, useGlobalStore } from "@/store/global";
 import { useMapStore } from "@/store/map";
 import { sendWSRequest } from "@/utils/ws";
 import { epochNow, ClientActionEnum, MAIN_CONTEXT_ID, MAP_CONSTANTS } from "@beatsync/shared";
@@ -47,9 +50,15 @@ function trackNameFromUrl(url: string): string {
 
 interface ShapeChain {
   buffer?: AudioBuffer;
-  bufferPromise?: Promise<AudioBuffer>; // in-flight decode for the current URL
-  url?: string; // URL the CURRENT buffer was actually decoded from — set only once decode completes
-  requestedUrl?: string; // latest URL asked for; leads `url` while a decode is in flight
+  bufferPromise?: Promise<AudioBuffer>; // in-flight whole-buffer decode (#138 fallback)
+  /** Streaming MP3 metadata (tiny ~100 B; zero PCM held while idle) (#140). */
+  streamMeta?: Mp3TrackMeta;
+  /** In-flight 16 KB Range header probe for streaming eligibility. */
+  probePromise?: Promise<Mp3TrackMeta | null>;
+  /** Active WebCodecs + AudioWorklet ring-buffer stream player (#140). */
+  streamPlayer?: StreamingZonePlayer;
+  url?: string; // URL the CURRENT buffer/streamMeta actually belongs to
+  requestedUrl?: string; // latest URL asked for; leads `url` while a load/probe is in flight
   // Live download progress (bytes) of the in-flight fetch. Present only while
   // the response is streaming in and carried a content-length; sits at 100%
   // through the decode phase, cleared when the load settles either way.
@@ -58,6 +67,7 @@ interface ShapeChain {
   proximityGain: GainNode; // 0..1 controlled by GPS distance
   lastGain: number; // latest proximity gain (0..1) for eviction protection
   lastAccessedAt: number; // monotonic access sequence for LRU tie-breaking
+  hasKeepalive: boolean; // tracks balanced acquire/release on backgroundKeepalive
   // A play() that arrived before the buffer was ready (typical for late joiners who
   // get a unicast SCHEDULED_ACTION/PLAY in the initial burst without a prior LOAD).
   // Re-invoked from loadAudioForShape() once decode completes.
@@ -97,9 +107,38 @@ function getOrCreateChain(shapeId: string): ShapeChain {
   // so map-room audio inherits the room's low-pass + master volume controls just like
   // audio-room playback does.
   gain.connect(audioContextManager.getInputNode());
-  const chain: ShapeChain = { proximityGain: gain, lastGain: 0, lastAccessedAt: ++accessSeq };
+  const chain: ShapeChain = {
+    proximityGain: gain,
+    lastGain: 0,
+    lastAccessedAt: ++accessSeq,
+    hasKeepalive: false,
+  };
   chains.set(shapeId, chain);
   return chain;
+}
+
+function acquireChainKeepalive(chain: ShapeChain): void {
+  if (chain.hasKeepalive) return;
+  chain.hasKeepalive = true;
+  backgroundKeepalive.acquire(() => {
+    for (const id of Array.from(chains.keys())) {
+      pauseShape(id);
+    }
+  });
+}
+
+function releaseChainKeepalive(chain: ShapeChain): void {
+  if (!chain.hasKeepalive) return;
+  chain.hasKeepalive = false;
+  backgroundKeepalive.release();
+}
+
+function isChainReadyForUrl(chain: ShapeChain, url: string): boolean {
+  return chain.url === url && (!!chain.streamMeta || !!chain.buffer);
+}
+
+function chainDurationSec(chain: ShapeChain): number | undefined {
+  return chain.streamMeta?.durationSec ?? chain.buffer?.duration;
 }
 
 /** Reuse an already-decoded AudioBuffer if another shape currently holds the same URL. */
@@ -160,21 +199,50 @@ function evictBuffers(opts: { reserveSlots?: number; protectShapeIds?: Set<strin
 async function loadAudioForShape(
   shapeId: string,
   url: string,
-  opts?: { protectShapeIds?: Set<string> }
+  opts?: { protectShapeIds?: Set<string>; forceWholeBuffer?: boolean }
 ): Promise<void> {
   const chain = getOrCreateChain(shapeId);
   touchChain(chain);
-  if (chain.url === url && chain.buffer) {
-    notifyLoaded(shapeId, url, chain.buffer.duration);
+  if (!opts?.forceWholeBuffer && isChainReadyForUrl(chain, url)) {
+    notifyLoaded(shapeId, url, chainDurationSec(chain));
     return;
   }
 
-  // Same URL already downloading — don't start a second fetch. The cull/resume
-  // effect re-fires playShape on every GPS tick while a zone is still loading,
-  // and duplicate downloads race each other's onProgress writes (the progress
-  // % visibly runs backwards) besides wasting the bandwidth we're waiting on.
-  // The in-flight load's completion handles pendingPlay + notifyLoaded.
-  if (chain.requestedUrl === url && chain.bufferPromise) return;
+  // Same URL already downloading or probing — don't start a duplicate fetch.
+  if (chain.requestedUrl === url && (chain.bufferPromise || chain.probePromise)) return;
+
+  // Streaming path (#140): probe 16 KB MP3 header + WebCodecs support first.
+  // If eligible, we skip whole-file download/decode entirely (~4 MB active PCM
+  // vs ~117 MB) and become ready in ~50ms. Non-MP3 / iOS ≤ 18 / non-206 servers
+  // return null and fall right through to #138's bounded whole-buffer path.
+  if (!opts?.forceWholeBuffer && canStreamAudio()) {
+    chain.requestedUrl = url;
+    const probe = probeStreamableMp3(resolveAudioUrl(url));
+    chain.probePromise = probe;
+    const meta = await probe;
+    if (chain.probePromise === probe) chain.probePromise = undefined;
+    if (chains.get(shapeId)?.requestedUrl !== url) return;
+
+    if (meta) {
+      // Clear any stale whole-track PCM buffer from a previous track on this zone.
+      if (!chain.sourceNode) chain.buffer = undefined;
+      chain.streamMeta = meta;
+      chain.url = url;
+      touchChain(chain);
+      useGlobalStore.getState().setTrackDuration(url, meta.durationSec);
+      notifyLoaded(shapeId, url, meta.durationSec);
+
+      if (chain.pendingPlay && chain.pendingPlay.audioSource === url) {
+        const { audioSource, trackTimeSeconds, targetServerTime, playbackRate } = chain.pendingPlay;
+        chain.pendingPlay = undefined;
+        playShape(shapeId, audioSource, trackTimeSeconds, targetServerTime, playbackRate);
+      }
+      return;
+    }
+  }
+
+  // Fallback whole-buffer path (#138): clear any stale streamMeta for this zone.
+  chain.streamMeta = undefined;
 
   // Deduplicate across shapes: if another zone already holds the decoded
   // AudioBuffer for this URL, share it with zero network/RAM cost.
@@ -326,22 +394,21 @@ function playShape(
   const chain = getOrCreateChain(shapeId);
   touchChain(chain);
 
-  // Buffer not ready (typical for late-join unicast resumes where there's no load
-  // gate). Stash the play parameters; loadAudioForShape will replay once decode
-  // completes.
-  if (!chain.buffer || chain.url !== audioSource) {
-    // Switching to a different track: stop the current source NOW. Otherwise it
-    // keeps looping (source.loop) audibly while the new track decodes, so the UI
-    // shows the new track but you still hear the previous one (#97). A brief
-    // silence during decode is expected (and closed by the server timeline).
-    if (chain.url !== audioSource && chain.sourceNode) {
-      try {
-        chain.sourceNode.stop();
-      } catch {
-        /* already stopped */
+  // Track not ready (neither stream metadata nor whole AudioBuffer). Stash the
+  // play parameters; loadAudioForShape will replay once probe/decode completes.
+  if (!isChainReadyForUrl(chain, audioSource)) {
+    // Switching to a different track: stop any current playback NOW. Otherwise it
+    // keeps playing audibly while the new track loads (#97).
+    if (chain.url !== audioSource) {
+      if (chain.sourceNode) {
+        stopSource(chain.sourceNode);
+        chain.sourceNode = undefined;
       }
-      chain.sourceNode.disconnect();
-      chain.sourceNode = undefined;
+      if (chain.streamPlayer) {
+        chain.streamPlayer.stop();
+        chain.streamPlayer = undefined;
+      }
+      releaseChainKeepalive(chain);
     }
     chain.pendingPlay = { audioSource, trackTimeSeconds, targetServerTime, playbackRate };
     void loadAudioForShape(shapeId, audioSource);
@@ -375,40 +442,19 @@ function playShape(
 
   chain.pendingPlay = undefined;
 
-  // Previous source (reschedules: track change, seek, SYNC_ZONES). Don't stop it
-  // yet — it keeps playing until the new schedule's start moment so reschedules
-  // are gapless; we stop it at exactly startAt below.
-  const oldSource = chain.sourceNode;
-  chain.sourceNode = undefined;
-
   const ctx = audioContextManager.getContext();
-  const source = audioContextManager.createBufferSource();
-  source.buffer = chain.buffer;
   // Zone loop semantics (#99): "loop" loops the whole PLAYLIST, not one song.
-  //  - A single-track looping zone loops the buffer seamlessly (gapless) — no
-  //    advance needed, so keep source.loop = true.
+  //  - A single-track looping zone loops seamlessly (gapless) — no advance needed.
   //  - A multi-track zone (or a non-looping zone) plays each track once and
-  //    advances via the onended handler below (wrapping to the top iff loop).
+  //    advances on end (wrapping to the top iff loop).
   const playlistNow = useGlobalStore.getState().playlists.get(shapeId);
   const trackCount = playlistNow?.tracks.length ?? 1;
   const zoneLoops = playlistNow?.loop ?? false;
-  source.loop = trackCount <= 1 && zoneLoops;
-  source.playbackRate.value = playbackRate; // beat-sync tempo (SYNC_ZONES); 1 = normal
-  source.connect(chain.proximityGain);
+  const shouldLoopSingleTrack = trackCount <= 1 && zoneLoops;
 
-  // Beatsync's exact scheduling logic, adapted for per-shape playback. Two cases:
-  //
-  //  1. ON TIME: rawWaitMs >= MIN_SCHEDULE_LEAD_MS. We have real audio-thread lead
-  //     time, so source.start lands sample-accurately. waitSeconds already accounts
-  //     for output latency, so audible playback hits targetServerTime exactly.
-  //
-  //  2. LATE: rawWaitMs < MIN_SCHEDULE_LEAD_MS. Calling source.start with ~0 lead
-  //     is racy (different tabs land a few ms apart → drift). Instead, give the
-  //     audio thread LATE_RETRY_DELAY_MS of lead time and advance the buffer
-  //     offset by the same amount + however long we've already missed. Mirrors
-  //     schedulePlay's retry-with-delay path in global.tsx:786.
+  // Beatsync's exact scheduling logic, shared across streaming and whole-buffer paths.
   const { waitSeconds, rawWaitMs, outputLatencyMs } = computeScheduleTiming(targetServerTime);
-  const duration = chain.buffer.duration;
+  const duration = chainDurationSec(chain) ?? 0;
   const state = useGlobalStore.getState();
 
   let startAt: number;
@@ -420,16 +466,6 @@ function playShape(
     offsetRaw = trackTimeSeconds;
     path = "on-time";
   } else {
-    // Late path. epochNow here matches the one calculateWaitTimeMilliseconds used
-    // inside computeScheduleTiming a moment ago, so the elapsed math is consistent.
-    //
-    // Sample becomes audible at wall time (now + LATE_RETRY_DELAY + outputLatency).
-    // Mapped to server time, that's (target + elapsed + LATE_RETRY_DELAY + outputLatency).
-    // For the audible position to match the server's intended timeline, the buffer
-    // offset must be advanced by the same delta — INCLUDING outputLatency. The
-    // on-time path's compensation hides this; the late path has to add it explicitly.
-    // The wall-clock delta converts to buffer seconds through playbackRate: a
-    // tempo-synced zone's buffer advances at rate × wall-clock.
     const effectiveOffsetMs = state.offsetEstimate + state.nudgeOffsetMs;
     const elapsedSinceTargetMs = epochNow() + effectiveOffsetMs - targetServerTime;
     startAt = ctx.currentTime + LATE_RETRY_DELAY_MS / 1000;
@@ -438,14 +474,100 @@ function playShape(
     path = "late";
   }
 
-  // Wrap into the looped buffer's range.
+  // Wrap into the track's range.
   const offset = duration > 0 ? ((offsetRaw % duration) + duration) % duration : 0;
+
+  // ── Streaming path (#140: WebCodecs AudioDecoder + AudioWorklet ring buffer) ──
+  if (chain.streamMeta && chain.url === audioSource) {
+    // Stop any previous whole-buffer source or prior stream on this shape.
+    if (chain.sourceNode) {
+      stopSource(chain.sourceNode);
+      chain.sourceNode = undefined;
+    }
+    if (chain.streamPlayer) {
+      chain.streamPlayer.stop();
+    }
+
+    const player = new StreamingZonePlayer(ctx, chain.proximityGain);
+    chain.streamPlayer = player;
+    acquireChainKeepalive(chain);
+
+    chain.lastSchedule = {
+      startedAtCtxTime: startAt,
+      startedAtOffset: offset,
+      targetServerTime,
+      requestedTrackTime: trackTimeSeconds,
+      playbackRate,
+      path,
+      offsetEstimateMs: state.offsetEstimate,
+      outputLatencyMs,
+      isSynced: state.isSynced,
+    };
+
+    void player.start({
+      resolvedUrl: resolveAudioUrl(audioSource),
+      meta: chain.streamMeta,
+      startAtCtxTime: startAt,
+      offsetSec: offset,
+      playbackRate,
+      loop: shouldLoopSingleTrack,
+      onStartAdjusted: (adjustedStartAt, adjustedOffset) => {
+        if (chain.streamPlayer === player && chain.lastSchedule) {
+          chain.lastSchedule = {
+            ...chain.lastSchedule,
+            startedAtCtxTime: adjustedStartAt,
+            startedAtOffset: adjustedOffset,
+          };
+        }
+      },
+      onEnded: !shouldLoopSingleTrack
+        ? () => {
+            if (chain.streamPlayer === player) {
+              chain.streamPlayer = undefined;
+              releaseChainKeepalive(chain);
+              advanceZonePlaylist(shapeId);
+            }
+          }
+        : undefined,
+      onRuntimeError: () => {
+        if (chain.streamPlayer !== player) return;
+        chain.streamPlayer = undefined;
+        chain.streamMeta = undefined;
+        chain.url = undefined;
+        releaseChainKeepalive(chain);
+        // Transparent runtime fallback to #138 whole-buffer decode.
+        chain.pendingPlay = { audioSource, trackTimeSeconds, targetServerTime, playbackRate };
+        void loadAudioForShape(shapeId, audioSource, { forceWholeBuffer: true });
+      },
+    });
+    return;
+  }
+
+  // ── Fallback whole-buffer path (#138: AudioBufferSourceNode) ──
+  if (!chain.buffer) return;
+  if (chain.streamPlayer) {
+    chain.streamPlayer.stop();
+    chain.streamPlayer = undefined;
+  }
+
+  // Previous source (reschedules: track change, seek, SYNC_ZONES). Don't stop it
+  // yet — it keeps playing until the new schedule's start moment so reschedules
+  // are gapless; we stop it at exactly startAt below.
+  const oldSource = chain.sourceNode;
+  chain.sourceNode = undefined;
+
+  const source = audioContextManager.createBufferSource();
+  source.buffer = chain.buffer;
+  source.loop = shouldLoopSingleTrack;
+  source.playbackRate.value = playbackRate; // beat-sync tempo (SYNC_ZONES); 1 = normal
+  source.connect(chain.proximityGain);
 
   try {
     source.start(startAt, offset);
   } catch (err) {
     console.error(`[mapAudio] failed to start shape ${shapeId}`, err);
     stopSource(oldSource); // new source failed — don't leave the old one orphaned
+    releaseChainKeepalive(chain);
     return;
   }
   // Hand over at the exact moment the new source begins (sample-accurate,
@@ -459,10 +581,17 @@ function playShape(
     }
   }
   chain.sourceNode = source;
+  acquireChainKeepalive(chain);
   // Non-seamless sources advance the playlist when they finish (#99). Seamless
   // single-track loops (source.loop === true) never end, so no handler.
   if (!source.loop) {
-    source.onended = () => advanceZonePlaylist(shapeId, source);
+    source.onended = () => {
+      if (chain.sourceNode === source) {
+        chain.sourceNode = undefined;
+        releaseChainKeepalive(chain);
+        advanceZonePlaylist(shapeId);
+      }
+    };
   }
   chain.lastSchedule = {
     startedAtCtxTime: startAt,
@@ -489,11 +618,9 @@ function playShape(
  * Clients that are range-culled tore their source down (no onended), so a zone
  * only advances while at least one listener is near it.
  */
-function advanceZonePlaylist(shapeId: string, endedSource: AudioBufferSourceNode): void {
+function advanceZonePlaylist(shapeId: string): void {
   const chain = chains.get(shapeId);
-  // Only a natural end leaves this as the live source. A manual stop, pause, or
-  // track switch reassigns chain.sourceNode first, so bail in those cases.
-  if (!chain || chain.sourceNode !== endedSource) return;
+  if (!chain) return;
 
   const state = useGlobalStore.getState();
   const playlist = state.playlists.get(shapeId);
@@ -540,9 +667,15 @@ function pauseShape(shapeId: string): void {
     audioContextManager.getContext().removeEventListener("statechange", ctxWaiter);
     ctxWaiters.delete(shapeId);
   }
-  if (!chain.sourceNode) return;
-  stopSource(chain.sourceNode);
-  chain.sourceNode = undefined;
+  if (chain.sourceNode) {
+    stopSource(chain.sourceNode);
+    chain.sourceNode = undefined;
+  }
+  if (chain.streamPlayer) {
+    chain.streamPlayer.stop();
+    chain.streamPlayer = undefined;
+  }
+  releaseChainKeepalive(chain);
 }
 
 /**
@@ -625,11 +758,18 @@ function reset(): void {
   for (const handler of ctxWaiters.values()) ctx.removeEventListener("statechange", handler);
   ctxWaiters.clear();
   for (const shapeId of Array.from(chains.keys())) unloadShape(shapeId);
+  backgroundKeepalive.reset();
 }
 
 export interface ShapePlaybackDebug {
   shapeId: string;
   isPlaying: boolean;
+  /** Which audio engine backs this zone: WebCodecs ring-buffer stream (#140) or whole AudioBuffer (#138). */
+  mode?: "stream" | "buffer";
+  /** Seconds of decoded PCM currently buffered ahead (streaming mode only). */
+  aheadSeconds?: number;
+  /** AudioWorklet underrun count (streaming mode only). */
+  underruns?: number;
   bufferDuration?: number;
   /** Where in the buffer we're playing RIGHT NOW (mod duration), based on ctx clock. */
   currentPosition?: number;
@@ -657,29 +797,36 @@ function getDebugInfo(): ShapePlaybackDebug[] {
 
   const out: ShapePlaybackDebug[] = [];
   for (const [shapeId, chain] of chains.entries()) {
+    const duration = chainDurationSec(chain);
+    const streamingActive = !!chain.streamPlayer?.isActive;
+    const isPlaying = !!chain.sourceNode || streamingActive;
+    const streamTelemetry = streamingActive ? chain.streamPlayer?.getTelemetry() : undefined;
     const info: ShapePlaybackDebug = {
       shapeId,
-      isPlaying: !!chain.sourceNode,
-      bufferDuration: chain.buffer?.duration,
+      isPlaying,
+      mode: chain.streamMeta ? "stream" : chain.buffer ? "buffer" : undefined,
+      aheadSeconds: streamTelemetry?.aheadSeconds,
+      underruns: streamTelemetry?.underruns,
+      bufferDuration: duration,
       lastSchedule: chain.lastSchedule,
     };
-    if (chain.sourceNode && chain.lastSchedule && chain.buffer) {
-      // Buffer position advances at playbackRate × wall-clock (tempo-synced zones).
+    if (isPlaying && chain.lastSchedule && duration && duration > 0) {
+      // Track position advances at playbackRate × wall-clock (tempo-synced zones).
       const rate = chain.lastSchedule.playbackRate;
       info.playbackRate = rate;
       const elapsedSinceStart = ctx.currentTime - chain.lastSchedule.startedAtCtxTime;
       const rawPos = chain.lastSchedule.startedAtOffset + rate * Math.max(0, elapsedSinceStart);
-      info.currentPosition = ((rawPos % chain.buffer.duration) + chain.buffer.duration) % chain.buffer.duration;
+      info.currentPosition = ((rawPos % duration) + duration) % duration;
 
       // What the server would say the position should be at the current moment.
       const elapsedSinceTargetMs = serverNowMs - chain.lastSchedule.targetServerTime;
       const intendedRaw = chain.lastSchedule.requestedTrackTime + (rate * Math.max(0, elapsedSinceTargetMs)) / 1000;
-      info.intendedPosition = ((intendedRaw % chain.buffer.duration) + chain.buffer.duration) % chain.buffer.duration;
+      info.intendedPosition = ((intendedRaw % duration) + duration) % duration;
 
       // Drift = current - intended. Wrap into [-duration/2, duration/2] for sane sign.
       const d = info.currentPosition - info.intendedPosition;
-      const half = chain.buffer.duration / 2;
-      info.driftSeconds = d > half ? d - chain.buffer.duration : d < -half ? d + chain.buffer.duration : d;
+      const half = duration / 2;
+      info.driftSeconds = d > half ? d - duration : d < -half ? d + duration : d;
 
       // Beat phase from the track's beatgrid (when imported): fraction of the
       // current beat elapsed. Beat-matched zones should agree on this number.
@@ -704,7 +851,8 @@ function knownShapeIds(): string[] {
  *  server may say a shape is "playing" while we're locally paused (because
  *  we're far away and the listener is range-culling). */
 function isShapePlaying(shapeId: string): boolean {
-  return !!chains.get(shapeId)?.sourceNode;
+  const chain = chains.get(shapeId);
+  return !!chain?.sourceNode || !!chain?.streamPlayer?.isActive;
 }
 
 /** True if this shape has a deferred play waiting on decode, NTP, or AudioContext unlock. */
@@ -771,9 +919,10 @@ export interface ZoneLoadInfo {
 function getLocalStates(): Map<string, ZoneLoadInfo> {
   const out = new Map<string, ZoneLoadInfo>();
   for (const [shapeId, chain] of chains.entries()) {
-    const state: ShapeLocalState = chain.sourceNode
+    const isPlaying = !!chain.sourceNode || !!chain.streamPlayer?.isActive;
+    const state: ShapeLocalState = isPlaying
       ? "playing"
-      : chain.bufferPromise || chain.pendingPlay
+      : chain.bufferPromise || chain.probePromise || chain.pendingPlay
         ? "loading"
         : "idle";
     const info: ZoneLoadInfo = { state };
@@ -781,7 +930,7 @@ function getLocalStates(): Map<string, ZoneLoadInfo> {
       info.loadedBytes = chain.loadProgress.loaded;
       info.totalBytes = chain.loadProgress.total;
     }
-    if (chain.buffer && chain.url) {
+    if ((chain.buffer || chain.streamMeta) && chain.url) {
       info.bufferedUrl = chain.url;
     }
     out.set(shapeId, info);
@@ -813,10 +962,10 @@ function preloadNearbyZones(): {
     const shape = shapes.get(p.id);
     const distanceMeters = ownPosition && shape ? distanceToShapeEdgeMeters(ownPosition, shape) : Infinity;
     const chain = chains.get(p.id);
-    const decoded = chain?.url === url && !!chain.buffer;
-    // In-flight requires a live bufferPromise — a failed load leaves
-    // requestedUrl set with no promise, and preload should retry those.
-    const inFlight = chain?.requestedUrl === url && !!chain.bufferPromise;
+    const decoded = chain?.url === url && (!!chain.buffer || !!chain.streamMeta);
+    // In-flight requires a live promise — a failed load leaves requestedUrl
+    // set with no promise, and preload should retry those.
+    const inFlight = chain?.requestedUrl === url && (!!chain.bufferPromise || !!chain.probePromise);
     candidates.push({
       shapeId: p.id,
       url,
