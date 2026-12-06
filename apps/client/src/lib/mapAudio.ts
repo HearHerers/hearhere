@@ -6,6 +6,15 @@
 // the only thing we add on top is per-shape storage (multiple parallel chains).
 
 import { audioContextManager } from "@/lib/audioContextManager";
+import { distanceToShapeEdgeMeters } from "@/lib/geo";
+import {
+  MAX_CACHED_MAP_BUFFERS,
+  selectNearbyPreloadShapes,
+  selectShapesToEvict,
+  shouldPlayZoneInRange,
+  type CachedShapeEntry,
+  type PreloadCandidate,
+} from "@/lib/mapAudioCache";
 import { extractFileNameFromUrl } from "@/lib/utils";
 import { computeScheduleTiming, downloadBufferFromURL, useGlobalStore } from "@/store/global";
 import { useMapStore } from "@/store/map";
@@ -47,6 +56,8 @@ interface ShapeChain {
   loadProgress?: { loaded: number; total: number };
   sourceNode?: AudioBufferSourceNode;
   proximityGain: GainNode; // 0..1 controlled by GPS distance
+  lastGain: number; // latest proximity gain (0..1) for eviction protection
+  lastAccessedAt: number; // monotonic access sequence for LRU tie-breaking
   // A play() that arrived before the buffer was ready (typical for late joiners who
   // get a unicast SCHEDULED_ACTION/PLAY in the initial burst without a prior LOAD).
   // Re-invoked from loadAudioForShape() once decode completes.
@@ -70,6 +81,11 @@ interface ShapeChain {
 }
 
 const chains = new Map<string, ShapeChain>();
+let accessSeq = 0;
+
+function touchChain(chain: ShapeChain): void {
+  chain.lastAccessedAt = ++accessSeq;
+}
 
 function getOrCreateChain(shapeId: string): ShapeChain {
   const existing = chains.get(shapeId);
@@ -81,9 +97,58 @@ function getOrCreateChain(shapeId: string): ShapeChain {
   // so map-room audio inherits the room's low-pass + master volume controls just like
   // audio-room playback does.
   gain.connect(audioContextManager.getInputNode());
-  const chain: ShapeChain = { proximityGain: gain };
+  const chain: ShapeChain = { proximityGain: gain, lastGain: 0, lastAccessedAt: ++accessSeq };
   chains.set(shapeId, chain);
   return chain;
+}
+
+/** Reuse an already-decoded AudioBuffer if another shape currently holds the same URL. */
+function findBufferedByUrl(url: string): AudioBuffer | undefined {
+  for (const chain of chains.values()) {
+    if (chain.url === url && chain.buffer) return chain.buffer;
+  }
+  return undefined;
+}
+
+/**
+ * Evict farthest / least-recently-used non-playing zone buffers so unique
+ * decoded AudioBuffers in RAM stay within `MAX_CACHED_MAP_BUFFERS - reserveSlots`.
+ * Gain nodes remain wired so re-entering an evicted zone cleanly re-fetches (#138).
+ */
+function evictBuffers(opts: { reserveSlots?: number; protectShapeIds?: Set<string> } = {}): number {
+  const { ownPosition, shapes } = useMapStore.getState();
+  const entries: CachedShapeEntry[] = [];
+
+  for (const [shapeId, chain] of chains.entries()) {
+    if (!chain.buffer || !chain.url) continue;
+    const shape = shapes.get(shapeId);
+    const distanceMeters = ownPosition && shape ? distanceToShapeEdgeMeters(ownPosition, shape) : Infinity;
+    const isProtected =
+      !!chain.sourceNode || !!chain.pendingPlay || chain.lastGain > 0 || (opts.protectShapeIds?.has(shapeId) ?? false);
+    entries.push({
+      shapeId,
+      url: chain.url,
+      isProtected,
+      distanceMeters,
+      lastAccessedAt: chain.lastAccessedAt,
+    });
+  }
+
+  const maxUnique = Math.max(0, MAX_CACHED_MAP_BUFFERS - (opts.reserveSlots ?? 0));
+  const evictedIds = selectShapesToEvict(entries, maxUnique);
+  if (evictedIds.length === 0) return 0;
+
+  for (const shapeId of evictedIds) {
+    const chain = chains.get(shapeId);
+    if (!chain) continue;
+    chain.buffer = undefined;
+    chain.url = undefined;
+    if (!chain.bufferPromise) {
+      chain.requestedUrl = undefined;
+    }
+  }
+  console.log(`[mapAudio] Evicted ${evictedIds.length} zone buffer(s) (budget=${MAX_CACHED_MAP_BUFFERS})`);
+  return evictedIds.length;
 }
 
 /**
@@ -92,8 +157,13 @@ function getOrCreateChain(shapeId: string): ShapeChain {
  * Sends AUDIO_SOURCE_LOADED to the server when ready so the per-shape load gate
  * can advance.
  */
-async function loadAudioForShape(shapeId: string, url: string): Promise<void> {
+async function loadAudioForShape(
+  shapeId: string,
+  url: string,
+  opts?: { protectShapeIds?: Set<string> }
+): Promise<void> {
   const chain = getOrCreateChain(shapeId);
+  touchChain(chain);
   if (chain.url === url && chain.buffer) {
     notifyLoaded(shapeId, url, chain.buffer.duration);
     return;
@@ -105,6 +175,34 @@ async function loadAudioForShape(shapeId: string, url: string): Promise<void> {
   // % visibly runs backwards) besides wasting the bandwidth we're waiting on.
   // The in-flight load's completion handles pendingPlay + notifyLoaded.
   if (chain.requestedUrl === url && chain.bufferPromise) return;
+
+  // Deduplicate across shapes: if another zone already holds the decoded
+  // AudioBuffer for this URL, share it with zero network/RAM cost.
+  const sharedBuffer = findBufferedByUrl(url);
+  if (sharedBuffer) {
+    chain.buffer = sharedBuffer;
+    chain.url = url;
+    chain.requestedUrl = url;
+    useGlobalStore.getState().setTrackDuration(url, sharedBuffer.duration);
+    notifyLoaded(shapeId, url, sharedBuffer.duration);
+    if (chain.pendingPlay && chain.pendingPlay.audioSource === url) {
+      const { audioSource, trackTimeSeconds, targetServerTime, playbackRate } = chain.pendingPlay;
+      chain.pendingPlay = undefined;
+      playShape(shapeId, audioSource, trackTimeSeconds, targetServerTime, playbackRate);
+    }
+    return;
+  }
+
+  // Release any stale non-playing buffer on this shape before fetching a new
+  // track, and free a slot in the global map budget BEFORE decoding so peak
+  // RAM doesn't spike to (MAX + 1) × ~117 MB on mobile Safari (#138).
+  if (!chain.sourceNode && chain.buffer && chain.url !== url) {
+    chain.buffer = undefined;
+    chain.url = undefined;
+  }
+  const protectedIds = new Set(opts?.protectShapeIds);
+  protectedIds.add(shapeId);
+  evictBuffers({ reserveSlots: 1, protectShapeIds: protectedIds });
 
   // One delayed retry absorbs transient download failures (flaky network,
   // storage hiccup); a second consecutive failure falls through to the catch
@@ -139,14 +237,10 @@ async function loadAudioForShape(shapeId: string, url: string): Promise<void> {
     }
     chain.buffer = buffer;
     chain.url = url; // buffer and its URL now agree
-    // Mirror the decoded buffer into the global audioSources registry so
-    // getAudioDuration (Queue's "--:--" → duration cell) lights up for shape
-    // tracks. Audio rooms hit this same path via loadAudioSource() in
-    // globalStore; map rooms decode through mapAudio, so we have to write it
-    // back ourselves.
-    useGlobalStore.setState((state) => ({
-      audioSources: state.audioSources.map((as) => (as.source.url === url ? { ...as, status: "loaded", buffer } : as)),
-    }));
+    touchChain(chain);
+    // Record lightweight duration metadata in globalStore (without pinning the
+    // ~117 MB AudioBuffer there, which would defeat #138 eviction).
+    useGlobalStore.getState().setTrackDuration(url, buffer.duration);
     notifyLoaded(shapeId, url, buffer.duration);
 
     // If a play() arrived while we were decoding (late-join resume), re-fire it now
@@ -157,6 +251,9 @@ async function loadAudioForShape(shapeId: string, url: string): Promise<void> {
       chain.pendingPlay = undefined;
       playShape(shapeId, audioSource, trackTimeSeconds, targetServerTime, playbackRate);
     }
+
+    // Re-enforce the cap in case concurrent decodes settled together.
+    evictBuffers({ protectShapeIds: protectedIds });
   } catch (err) {
     console.error(`[mapAudio] decode failed for shape ${shapeId}`, err);
     // Surface the failure — without this the zone shows "playing" while its
@@ -227,6 +324,7 @@ function playShape(
   playbackRate: number = 1
 ): void {
   const chain = getOrCreateChain(shapeId);
+  touchChain(chain);
 
   // Buffer not ready (typical for late-join unicast resumes where there's no load
   // gate). Stash the play parameters; loadAudioForShape will replay once decode
@@ -455,6 +553,7 @@ function setProximityGain(shapeId: string, gain: number): void {
   const chain = getOrCreateChain(shapeId);
   const ctx = audioContextManager.getContext();
   const clamped = Math.max(0, Math.min(1, gain));
+  chain.lastGain = clamped;
   const param = chain.proximityGain.gain;
   param.cancelScheduledValues(ctx.currentTime);
   param.setValueAtTime(param.value, ctx.currentTime);
@@ -608,6 +707,45 @@ function isShapePlaying(shapeId: string): boolean {
   return !!chains.get(shapeId)?.sourceNode;
 }
 
+/** True if this shape has a deferred play waiting on decode, NTP, or AudioContext unlock. */
+function hasPendingPlay(shapeId: string): boolean {
+  return !!chains.get(shapeId)?.pendingPlay;
+}
+
+/**
+ * True if the listener's current position is close enough to the shape to
+ * warrant loading/playing its audio (within `falloff + enter/exit buffer`).
+ * Returns false before the listener has a position — audio gain is 0 until
+ * then anyway, and loading all 14+ zones before GPS locks causes immediate
+ * mobile Safari OOM reloads (#138).
+ */
+function isShapeInRange(shapeId: string): boolean {
+  const { ownPosition, shapes } = useMapStore.getState();
+  if (!ownPosition) return false;
+  const shape = shapes.get(shapeId);
+  if (!shape) return false;
+  const distanceMeters = distanceToShapeEdgeMeters(ownPosition, shape);
+  return shouldPlayZoneInRange({
+    distanceMeters,
+    falloffMeters: shape.falloffMeters,
+    isCurrentlyPlaying: isShapePlaying(shapeId),
+  });
+}
+
+/**
+ * Acknowledge a server LOAD_AUDIO_SOURCE for an out-of-range zone without
+ * fetching its bytes, so distant listeners never stall the server's 3s load
+ * gate for listeners who are actually inside that zone.
+ */
+function ackOutOfRangeLoad(shapeId: string, url: string): void {
+  notifyLoaded(shapeId, url);
+}
+
+/** Enforce the buffer budget after range-culling or position updates. */
+function evictExcessBuffers(): number {
+  return evictBuffers();
+}
+
 /** What THIS device is doing with a zone's audio right now — the server's
  *  playbackState says what SHOULD be playing; this says what IS:
  *   - "playing": a source node is live (sound is/will be produced here)
@@ -652,49 +790,88 @@ function getLocalStates(): Map<string, ZoneLoadInfo> {
 }
 
 /**
- * Download + decode every zone's current track NOW, ignoring range gating, so
- * walking into any zone later starts instantly instead of stalling on a
- * download (the slow-connection late-join gap). Device-local only — the only
- * server traffic is the standard AUDIO_SOURCE_LOADED notifications.
- *
- * Deliberate RAM-for-latency trade: decoded PCM is ~20 MB per track-minute and
- * map chains keep buffers until the shape is deleted (range-culling only tears
- * down source nodes) — which is exactly what makes preloading stick. Hence an
- * explicit user action, not a default.
+ * Download + decode the nearest zones' current tracks (capped to
+ * MAX_CACHED_MAP_BUFFERS) so walking into adjacent zones starts instantly
+ * without blowing past mobile Safari's memory ceiling (#138).
  */
-function preloadAllZones(): { started: number; alreadyLoaded: number; total: number } {
+function preloadNearbyZones(): {
+  started: number;
+  alreadyLoaded: number;
+  targetCount: number;
+  totalInRoom: number;
+  needsPosition: boolean;
+} {
   const { playlists } = useGlobalStore.getState();
-  let started = 0;
-  let alreadyLoaded = 0;
-  let total = 0;
+  const { ownPosition, shapes } = useMapStore.getState();
+  const candidates: PreloadCandidate[] = [];
+
   for (const p of playlists.values()) {
     if (p.id === MAIN_CONTEXT_ID) continue; // Room Pool is a library, not a zone
     // The track we'd hear on entry: the scheduled one, else the queue head.
     const url = p.playbackState.audioSource || p.tracks[0]?.url;
     if (!url) continue;
-    total++;
+    const shape = shapes.get(p.id);
+    const distanceMeters = ownPosition && shape ? distanceToShapeEdgeMeters(ownPosition, shape) : Infinity;
     const chain = chains.get(p.id);
     const decoded = chain?.url === url && !!chain.buffer;
     // In-flight requires a live bufferPromise — a failed load leaves
     // requestedUrl set with no promise, and preload should retry those.
     const inFlight = chain?.requestedUrl === url && !!chain.bufferPromise;
-    if (decoded || inFlight) {
-      alreadyLoaded++;
-      continue;
-    }
-    started++;
-    void loadAudioForShape(p.id, url);
+    candidates.push({
+      shapeId: p.id,
+      url,
+      distanceMeters,
+      alreadyBufferedOrInFlight: decoded || inFlight,
+    });
   }
-  return { started, alreadyLoaded, total };
+
+  if (candidates.length === 0) {
+    return { started: 0, alreadyLoaded: 0, targetCount: 0, totalInRoom: 0, needsPosition: false };
+  }
+
+  if (!ownPosition && candidates.length > MAX_CACHED_MAP_BUFFERS) {
+    return {
+      started: 0,
+      alreadyLoaded: 0,
+      targetCount: 0,
+      totalInRoom: candidates.length,
+      needsPosition: true,
+    };
+  }
+
+  const { toStart, alreadyLoadedCount, targetZoneCount } = selectNearbyPreloadShapes(
+    candidates,
+    MAX_CACHED_MAP_BUFFERS
+  );
+  const protectShapeIds = new Set(toStart.map((c) => c.shapeId));
+  for (const c of candidates) {
+    if (c.alreadyBufferedOrInFlight && protectShapeIds.size < MAX_CACHED_MAP_BUFFERS) {
+      protectShapeIds.add(c.shapeId);
+    }
+  }
+  for (const c of toStart) {
+    void loadAudioForShape(c.shapeId, c.url, { protectShapeIds });
+  }
+  return {
+    started: toStart.length,
+    alreadyLoaded: alreadyLoadedCount,
+    targetCount: targetZoneCount,
+    totalInRoom: candidates.length,
+    needsPosition: false,
+  };
 }
 
 export const mapAudio = {
   loadAudioForShape,
+  ackOutOfRangeLoad,
   playShape,
   pauseShape,
   isShapePlaying,
+  hasPendingPlay,
+  isShapeInRange,
+  evictExcessBuffers,
   getLocalStates,
-  preloadAllZones,
+  preloadNearbyZones,
   setProximityGain,
   unloadShape,
   knownShapeIds,

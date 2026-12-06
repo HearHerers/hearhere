@@ -25,6 +25,7 @@
 import { Button } from "@/components/ui/button";
 import { useLocalZonePlayback } from "@/hooks/useLocalZonePlayback";
 import { mapAudio } from "@/lib/mapAudio";
+import { MAX_CACHED_MAP_BUFFERS } from "@/lib/mapAudioCache";
 import { useCanMutate, useGlobalStore } from "@/store/global";
 import { MAIN_CONTEXT_ID } from "@beatsync/shared";
 import { HardDriveDownload, Loader2, Pause, Play, StepForward } from "lucide-react";
@@ -100,11 +101,19 @@ export const EnsembleControls = () => {
   };
 
   const handlePreload = () => {
-    const { started, total } = mapAudio.preloadAllZones();
-    if (total === 0) {
+    const { started, targetCount, totalInRoom, needsPosition } = mapAudio.preloadNearbyZones();
+    if (totalInRoom === 0) {
       toast.info("No zone audio to preload yet.");
+    } else if (needsPosition) {
+      toast.info("Set your position on the map first to preload nearby zones.");
     } else if (started === 0) {
-      toast.success(`All ${total} zone${total === 1 ? "" : "s"} already loaded on this device.`);
+      const scope =
+        targetCount < totalInRoom
+          ? `Nearest ${targetCount} zone${targetCount === 1 ? "" : "s"}`
+          : `All ${targetCount} zone${targetCount === 1 ? "" : "s"}`;
+      toast.success(`${scope} already loaded on this device.`);
+    } else if (targetCount < totalInRoom) {
+      toast.info(`Preloading ${started} nearby zone${started === 1 ? "" : "s"}…`);
     } else {
       toast.info(`Preloading ${started} zone${started === 1 ? "" : "s"}…`);
     }
@@ -130,9 +139,10 @@ export const EnsembleControls = () => {
           </span>
         )}
       </div>
-      {/* Device-local: downloads every zone's current track now so entering
-          any zone starts instantly. Not gated on canMutate — listeners on slow
-          connections are exactly who needs it. */}
+      {/* Device-local: downloads up to MAX_CACHED_MAP_BUFFERS nearby zones'
+          current tracks so walking into adjacent zones starts instantly without
+          exceeding mobile Safari's memory budget (#138). Not gated on canMutate
+          — listeners on slow connections are exactly who needs it. */}
       {totalWithTracks > 0 && (
         <Button
           size="sm"
@@ -140,9 +150,14 @@ export const EnsembleControls = () => {
           onClick={handlePreload}
           disabled={loadingCount > 0}
           className="h-8 px-2 text-xs text-neutral-400 hover:text-neutral-100"
-          title="Download all zone audio to this device now, so playback starts instantly when you enter a zone (uses data)"
+          title={
+            totalWithTracks > MAX_CACHED_MAP_BUFFERS
+              ? `Download the nearest ${MAX_CACHED_MAP_BUFFERS} zones' audio now so entering them starts instantly (capped to protect device memory)`
+              : "Download zone audio to this device now, so playback starts instantly when you enter a zone (uses data)"
+          }
         >
-          <HardDriveDownload className="mr-1 size-3.5" /> Preload
+          <HardDriveDownload className="mr-1 size-3.5" />{" "}
+          {totalWithTracks > MAX_CACHED_MAP_BUFFERS ? "Preload nearby" : "Preload"}
         </Button>
       )}
       {canMutate && !anyPlaying && resumableCount > 0 && (
