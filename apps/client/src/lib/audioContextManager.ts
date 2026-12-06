@@ -61,8 +61,15 @@ class AudioContextManager {
    */
   getContext(): AudioContext {
     if (!this.audioContext || this.audioContext.state === "closed") {
-      console.log("[AudioContextManager] Creating new AudioContext");
-      this.audioContext = new AudioContext();
+      console.log("[AudioContextManager] Creating new AudioContext (latencyHint=playback)");
+      try {
+        // Use a larger, steadier device buffer than the default "interactive"
+        // hint: we already compensate for outputLatency in scheduling, and
+        // "playback" absorbs Android CPU-governor hiccups when the screen dims (#140).
+        this.audioContext = new AudioContext({ latencyHint: "playback" });
+      } catch {
+        this.audioContext = new AudioContext();
+      }
       this.setupStateChangeListener();
       this.setupMasterGain();
       this.registerSilentAudioBypass();
