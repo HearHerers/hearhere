@@ -36,7 +36,9 @@ export const PlaylistRow = ({
   actions?: React.ReactNode;
   showDuration?: boolean;
 }) => {
+  const cachedDuration = useGlobalStore((state) => state.trackDurations[sourceState.source.url] ?? 0);
   const getAudioDuration = useGlobalStore((state) => state.getAudioDuration);
+  const duration = cachedDuration > 0 ? cachedDuration : getAudioDuration({ url: sourceState.source.url });
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id });
 
   const isLoading = sourceState.status === "loading";
@@ -183,8 +185,8 @@ export const PlaylistRow = ({
         <div className="ml-4 flex items-center gap-2">
           {showDuration && (
             <div className="text-xs text-neutral-500 select-none min-w-[3rem] text-right">
-              {!isLoading && sourceState.status === "loaded" && active ? (
-                formatTime(getAudioDuration({ url: sourceState.source.url }))
+              {!isLoading && active && duration > 0 ? (
+                formatTime(duration)
               ) : (
                 <span className="text-neutral-700">--:--</span>
               )}

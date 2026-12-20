@@ -32,6 +32,7 @@ import { useGeolocation } from "@/hooks/useGeolocation";
 import { audioContextManager } from "@/lib/audioContextManager";
 import { distanceToShapeEdgeMeters, proximityGainForShape } from "@/lib/geo";
 import { mapAudio } from "@/lib/mapAudio";
+import { shouldPlayZoneInRange } from "@/lib/mapAudioCache";
 import { hasSeenOnboarding } from "@/lib/onboarding";
 import { cn } from "@/lib/utils";
 import { useGlobalStore } from "@/store/global";
@@ -233,17 +234,22 @@ export const MapRoom = ({ roomId }: MapRoomProps) => {
       nextGains.set(shape.id, gain);
       mapAudio.setProximityGain(shape.id, gain);
 
-      // Range cull: 3× past the falloff = fully out of earshot. Pause locally
-      // (server stays "playing" for everyone else). Inside this threshold, if
-      // the server says we should be playing and we're not, resume.
+      // Range cull with hysteresis (falloff + 10m enter, falloff + 20m exit):
+      // pause locally once safely out of earshot (server stays "playing" for
+      // everyone else). Inside the threshold, resume from the server's
+      // mirrored playbackState so timing stays in sync without a roundtrip.
       const distance = distanceToShapeEdgeMeters(ownPosition, shape);
-      const cullDistance = Math.max(shape.falloffMeters * 3, 50);
-      const inRange = distance <= cullDistance;
       const serverPlayback = playlists.get(shape.id)?.playbackState;
       const serverIsPlaying = serverPlayback?.type === "playing" && !!serverPlayback.audioSource;
       const locallyPlaying = mapAudio.isShapePlaying(shape.id);
+      const pendingPlay = mapAudio.hasPendingPlay(shape.id);
+      const inRange = shouldPlayZoneInRange({
+        distanceMeters: distance,
+        falloffMeters: shape.falloffMeters,
+        isCurrentlyPlaying: locallyPlaying || pendingPlay,
+      });
 
-      if (!inRange && locallyPlaying) {
+      if (!inRange && (locallyPlaying || pendingPlay)) {
         mapAudio.pauseShape(shape.id);
       } else if (inRange && serverIsPlaying && !locallyPlaying && serverPlayback) {
         // Pass the mirrored playbackRate: a beat-synced zone (SYNC_ZONES,
@@ -258,6 +264,9 @@ export const MapRoom = ({ roomId }: MapRoomProps) => {
         );
       }
     }
+    // Enforce the decoded-buffer budget now that proximity gains and playing
+    // states reflect the listener's updated position (#138).
+    mapAudio.evictExcessBuffers();
     useMapStore.getState().setProximityGains(nextGains);
   }, [ownPosition, shapes, playlists]);
 

@@ -669,7 +669,7 @@ export const MapCanvas = ({ canMutate }: MapCanvasProps) => {
       const info = localStates.get(id);
       const isLoading = info?.state === "loading";
       // The track a walk-in would play: the scheduled one, else the queue head
-      // (same rule as preloadAllZones). Unloaded = that track isn't the one
+      // (same rule as preloadNearbyZones). Unloaded = that track isn't the one
       // buffered — covers no-chain-yet AND a stale buffer after a track change.
       const playlist = playlists.get(id);
       const entryUrl = playlist ? playlist.playbackState.audioSource || playlist.tracks[0]?.url : undefined;

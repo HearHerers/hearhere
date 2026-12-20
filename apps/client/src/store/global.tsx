@@ -90,6 +90,9 @@ export type AudioSourceState = z.infer<typeof AudioSourceStateSchema>;
 interface GlobalStateValues {
   // Audio Sources
   audioSources: AudioSourceState[]; // Playlist with loading states
+  /** Lightweight URL → duration (seconds) cache populated by mapAudio without
+   *  retaining decoded AudioBuffers in globalStore (#138). */
+  trackDurations: Record<string, number>;
   bufferAccessQueue: string[]; // Track URL access order for LRU eviction
   isInitingSystem: boolean;
   hasUserStartedSystem: boolean; // Track if user has clicked "Start System" at least once
@@ -175,6 +178,7 @@ interface GlobalStateValues {
 interface GlobalState extends GlobalStateValues {
   // Methods
   getAudioDuration: ({ url }: { url: string }) => number;
+  setTrackDuration: (url: string, durationSec: number) => void;
   getSelectedTrack: () => AudioSourceState | null;
   handleSetAudioSources: (data: SetAudioSourcesType) => void;
   /** Replace the full server-mirrored playlist map. Called by PLAYLISTS_UPDATE. */
@@ -276,6 +280,7 @@ interface GlobalState extends GlobalStateValues {
 const initialState: GlobalStateValues = {
   // Audio Sources
   audioSources: [],
+  trackDurations: {},
   bufferAccessQueue: [],
   playlists: new Map(),
 
@@ -1567,12 +1572,22 @@ export const useGlobalStore = create<GlobalState>((set, get) => {
 
     getAudioDuration: ({ url }) => {
       const state = get();
+      const cached = state.trackDurations[url];
+      if (cached !== undefined && cached > 0) return cached;
       const audioSource = state.audioSources.find((as) => as.source.url === url);
       if (!audioSource || audioSource.status !== "loaded" || !audioSource.buffer) {
         // Return 0 for loading/error states or not found
         return 0;
       }
       return audioSource.buffer.duration;
+    },
+
+    setTrackDuration: (url, durationSec) => {
+      if (!(durationSec > 0)) return;
+      set((state) => {
+        if (state.trackDurations[url] === durationSec) return state;
+        return { trackDurations: { ...state.trackDurations, [url]: durationSec } };
+      });
     },
 
     getSelectedTrack: () => {

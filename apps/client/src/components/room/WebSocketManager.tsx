@@ -207,9 +207,15 @@ export const WebSocketManager = ({ roomId, username, requestedRoomType }: WebSoc
           setMessages(event.messages, event.isFullSync, event.newestId);
         } else if (event.type === "LOAD_AUDIO_SOURCE") {
           // Shape-scoped loads belong to the map audio engine. The audio-room engine
-          // only handles unscoped loads.
+          // only handles unscoped loads. Only fetch/decode zones near this listener;
+          // far-away zones ACK immediately so we don't stall the 3s load gate for
+          // in-range listeners or blow mobile Safari's RAM budget (#138).
           if (event.contextId) {
-            void mapAudio.loadAudioForShape(event.contextId, event.audioSourceToPlay.url);
+            if (mapAudio.isShapeInRange(event.contextId)) {
+              void mapAudio.loadAudioForShape(event.contextId, event.audioSourceToPlay.url);
+            } else {
+              mapAudio.ackOutOfRangeLoad(event.contextId, event.audioSourceToPlay.url);
+            }
           } else {
             handleLoadAudioSource(event);
           }
@@ -262,15 +268,9 @@ export const WebSocketManager = ({ roomId, username, requestedRoomType }: WebSoc
             // playbackRate rides on SYNC_ZONES reschedules and rate-preserving
             // resumes; absent means normal speed (and resets any prior sync rate).
             const playbackRate = scheduledAction.playbackRate ?? 1;
-            mapAudio.playShape(
-              scheduledAction.contextId,
-              scheduledAction.audioSource,
-              scheduledAction.trackTimeSeconds,
-              serverTimeToExecute,
-              playbackRate
-            );
-            // Mirror the playing state into the client's playlists map so the
-            // UI (Queue selection, EnsembleControls counter) updates.
+            // Always mirror the playing state into the client's playlists map so
+            // the UI (Queue selection, EnsembleControls counter) updates AND so
+            // MapRoom's proximity effect can start playback on walk-in.
             useGlobalStore.getState().setContextPlayback(scheduledAction.contextId, {
               type: "playing",
               audioSource: scheduledAction.audioSource,
@@ -278,6 +278,22 @@ export const WebSocketManager = ({ roomId, username, requestedRoomType }: WebSoc
               trackPositionSeconds: scheduledAction.trackTimeSeconds,
               playbackRate,
             });
+            // Only decode/play locally when the listener is within range (or
+            // already playing this zone, e.g. SYNC_ZONES reschedule). Skipping
+            // out-of-range zones stops late-join sync bursts and Play All from
+            // downloading every zone in a 14-zone room (#138).
+            if (
+              mapAudio.isShapeInRange(scheduledAction.contextId) ||
+              mapAudio.isShapePlaying(scheduledAction.contextId)
+            ) {
+              mapAudio.playShape(
+                scheduledAction.contextId,
+                scheduledAction.audioSource,
+                scheduledAction.trackTimeSeconds,
+                serverTimeToExecute,
+                playbackRate
+              );
+            }
           } else {
             schedulePlay({
               trackTimeSeconds: scheduledAction.trackTimeSeconds,
