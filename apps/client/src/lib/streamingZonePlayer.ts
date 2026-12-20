@@ -64,6 +64,24 @@ export function markUrlNonStreamable(url: string): void {
   metaCache.set(url, Promise.resolve(null));
 }
 
+/** Non-2xx HTTP response; `status` lets callers tell transient from definite failures. */
+export class HttpStatusError extends Error {
+  constructor(readonly status: number) {
+    super(`HTTP ${status}`);
+  }
+}
+
+/** Network errors, 5xx and 429 are worth retrying later; other statuses are definite. */
+export function isTransientFetchError(err: unknown): boolean {
+  if (err instanceof HttpStatusError) return err.status >= 500 || err.status === 429;
+  return true;
+}
+
+/**
+ * GET one byte range. Only a 206 (or 416 past EOF) carries usable bytes: a 200
+ * means the host ignored `Range` and is sending the WHOLE file, so its body is
+ * cancelled unread (never buffered) and reported as `status: 200` with no bytes.
+ */
 async function fetchRange(
   resolvedUrl: string,
   start: number,
@@ -81,15 +99,20 @@ async function fetchRange(
       totalBytes: parseContentRangeTotal(res.headers.get("content-range")),
     };
   }
-  if (!res.ok && res.status !== 206) {
-    throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    void res.body?.cancel().catch(() => {});
+    throw new HttpStatusError(res.status);
+  }
+  if (res.status !== 206) {
+    void res.body?.cancel().catch(() => {});
+    return { status: res.status, bytes: new Uint8Array(0), totalBytes: null };
   }
   const buf = await res.arrayBuffer();
-  const totalBytes =
-    res.status === 206
-      ? parseContentRangeTotal(res.headers.get("content-range"))
-      : Number(res.headers.get("content-length")) || buf.byteLength;
-  return { status: res.status, bytes: new Uint8Array(buf), totalBytes };
+  return {
+    status: 206,
+    bytes: new Uint8Array(buf),
+    totalBytes: parseContentRangeTotal(res.headers.get("content-range")),
+  };
 }
 
 /**
@@ -106,6 +129,7 @@ export function probeStreamableMp3(resolvedUrl: string): Promise<Mp3TrackMeta | 
   const cached = metaCache.get(resolvedUrl);
   if (cached) return cached;
 
+  let transientFailure = false;
   const probePromise = (async (): Promise<Mp3TrackMeta | null> => {
     try {
       const first = await fetchRange(resolvedUrl, 0, PROBE_BYTES - 1);
@@ -141,14 +165,20 @@ export function probeStreamableMp3(resolvedUrl: string): Promise<Mp3TrackMeta | 
       if (!support.supported) return null;
 
       return meta;
-    } catch {
+    } catch (err) {
+      transientFailure = isTransientFetchError(err);
       return null;
     }
   })();
 
-  // Don't permanently cache transient network failures — only cache definite
-  // results (success or non-MP3/unsupported). If probe threw, allow retry.
   metaCache.set(resolvedUrl, probePromise);
+  // Don't let a transient failure (network blip, 5xx) disable streaming for
+  // this URL for the rest of the session: drop it so the next load probes
+  // again. Definite answers (non-MP3, no Range support, 4xx, unsupported
+  // codec) stay cached as null.
+  void probePromise.then(() => {
+    if (transientFailure && metaCache.get(resolvedUrl) === probePromise) metaCache.delete(resolvedUrl);
+  });
   return probePromise;
 }
 
@@ -166,6 +196,10 @@ export interface StreamingStartParams {
   /** Called if slow network delayed the first chunk past `startAtCtxTime` and
    *  the player advanced the start/offset to remain sample-accurate. */
   onStartAdjusted?: (adjustedStartAtCtxTime: number, adjustedOffsetSec: number) => void;
+  /** Called once the worklet start time is locked in (possibly adjusted late).
+   *  The caller uses it to stop whatever this stream replaces at that exact
+   *  ctx time, so reschedules are gapless. */
+  onScheduled?: (startCtxTime: number) => void;
   /** Called when a non-looping track finishes draining cleanly. */
   onEnded?: () => void;
   /** Called if AudioDecoder or Range streaming fails mid-flight so mapAudio
@@ -200,6 +234,8 @@ export class StreamingZonePlayer {
   private fetchedBytes = 0;
   private inputSampleRate = 48000;
   private playbackRate = 1;
+  private scheduled = false;
+  private stopTimer: ReturnType<typeof setTimeout> | null = null;
   private onEndedCb?: () => void;
 
   constructor(ctx: AudioContext, destination: AudioNode) {
@@ -229,6 +265,7 @@ export class StreamingZonePlayer {
     this.consumedInputFrames = 0;
     this.underruns = 0;
     this.fetchedBytes = 0;
+    this.scheduled = false;
     this.inputSampleRate = params.meta.sampleRate;
     this.playbackRate = params.playbackRate;
     this.onEndedCb = params.onEnded;
@@ -316,6 +353,8 @@ export class StreamingZonePlayer {
           inputSampleRate: params.meta.sampleRate,
           playbackRate: params.playbackRate,
         });
+        this.scheduled = true;
+        params.onScheduled?.(effectiveStartAt);
       };
 
       const sendBlock = () => {
@@ -449,6 +488,13 @@ export class StreamingZonePlayer {
         const chunk = await fetchRange(params.resolvedUrl, bytePos, rangeEnd, abort.signal);
         if (!this.active || this.generation !== myGen || runtimeFailed) break;
 
+        if (chunk.status !== 206 && chunk.status !== 416) {
+          // Host stopped honouring Range mid-stream (e.g. a cache MISS answered
+          // with the full object). Treating those bytes as starting at bytePos
+          // would play the wrong audio, so fall back to whole-buffer decode.
+          failAndFallback(new Error(`Expected 206 Partial Content, got ${chunk.status}`));
+          return;
+        }
         if (chunk.status === 416 || chunk.bytes.byteLength === 0) {
           if (params.loop) {
             bytePos = params.meta.firstAudioFrameByte;
@@ -509,10 +555,36 @@ export class StreamingZonePlayer {
     }
   }
 
+  /**
+   * Keep playing until `ctxTime`, then stop at exactly that frame (used to hand
+   * over gaplessly to a replacement stream). A stream that has not scheduled
+   * yet is not audible, so it just stops now.
+   */
+  stopAt(ctxTime: number): void {
+    if (!this.active || !this.scheduled || !this.workletNode) {
+      this.stop();
+      return;
+    }
+    this.workletNode.port.postMessage({ type: "stopAt", generation: this.generation, ctxTime });
+    // The worklet cuts audio sample-accurately; tear the node and decoder down
+    // shortly after that moment.
+    const delayMs = Math.max(0, (ctxTime - this.ctx.currentTime) * 1000) + 100;
+    if (this.stopTimer) clearTimeout(this.stopTimer);
+    this.stopTimer = setTimeout(() => {
+      this.stopTimer = null;
+      this.stop();
+    }, delayMs);
+  }
+
   stop(): void {
     this.generation++;
     this.active = false;
+    this.scheduled = false;
     this.onEndedCb = undefined;
+    if (this.stopTimer) {
+      clearTimeout(this.stopTimer);
+      this.stopTimer = null;
+    }
 
     if (this.abortController) {
       try {

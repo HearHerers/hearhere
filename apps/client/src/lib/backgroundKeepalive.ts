@@ -10,12 +10,19 @@
 // Web Audio natively (and an extra <audio> element can conflict with Web Audio
 // routing), so the silent element is skipped there.
 
-type PauseHandler = () => void;
+type Handler = () => void;
 
 class BackgroundKeepalive {
   private audioEl: HTMLAudioElement | null = null;
   private refCount = 0;
-  private onPause: PauseHandler | null = null;
+  private onPause: Handler | null = null;
+  private onPlay: Handler | null = null;
+
+  /** Lock-screen / media-key Pause and Play. Pause mutes this device; Play resumes it. */
+  setHandlers(handlers: { onPause: Handler; onPlay: Handler }): void {
+    this.onPause = handlers.onPause;
+    this.onPlay = handlers.onPlay;
+  }
 
   private shouldUseSilentElement(): boolean {
     if (typeof window === "undefined" || typeof document === "undefined") return false;
@@ -43,8 +50,7 @@ class BackgroundKeepalive {
    * Call when at least one map zone starts playing. Ref-counted so multiple
    * zones share one keepalive element and stop it only when all zones pause.
    */
-  acquire(onPause?: PauseHandler): void {
-    if (onPause) this.onPause = onPause;
+  acquire(): void {
     this.refCount++;
     if (this.refCount > 1) return;
 
@@ -63,12 +69,13 @@ class BackgroundKeepalive {
           artist: "Synchronized spatial audio",
         });
         navigator.mediaSession.playbackState = "playing";
-        // Wire lock-screen Pause so tapping it actually pauses the room's local zones.
+        // Lock-screen Pause mutes this device (not the room); Play resumes it
+        // from the room's current timeline.
         navigator.mediaSession.setActionHandler("pause", () => {
           this.onPause?.();
         });
         navigator.mediaSession.setActionHandler("play", () => {
-          // No-op: resumption is driven by room state / proximity.
+          this.onPlay?.();
         });
       } catch {
         // MediaSession action handlers are optional across browsers.
@@ -101,7 +108,6 @@ class BackgroundKeepalive {
   /** Force-stop (e.g. room reset / unmount). */
   reset(): void {
     this.refCount = 0;
-    this.onPause = null;
     if (this.audioEl) {
       try {
         this.audioEl.pause();

@@ -21,7 +21,7 @@ import { canStreamAudio, probeStreamableMp3, StreamingZonePlayer } from "@/lib/s
 import { extractFileNameFromUrl } from "@/lib/utils";
 import { computeScheduleTiming, downloadBufferFromURL, resolveAudioUrl, useGlobalStore } from "@/store/global";
 import { useMapStore } from "@/store/map";
-import { sendWSRequest } from "@/utils/ws";
+import { onLocalPlayRequest, sendWSRequest } from "@/utils/ws";
 import { epochNow, ClientActionEnum, MAIN_CONTEXT_ID, MAP_CONSTANTS } from "@beatsync/shared";
 import { toast } from "sonner";
 
@@ -57,6 +57,10 @@ interface ShapeChain {
   probePromise?: Promise<Mp3TrackMeta | null>;
   /** Active WebCodecs + AudioWorklet ring-buffer stream player (#140). */
   streamPlayer?: StreamingZonePlayer;
+  /** Playback (streams or buffer sources) being replaced by a reschedule. It
+   *  keeps sounding until the replacement locks its start time, then stops at
+   *  exactly that frame. */
+  retiring: Retiring[];
   url?: string; // URL the CURRENT buffer/streamMeta actually belongs to
   requestedUrl?: string; // latest URL asked for; leads `url` while a load/probe is in flight
   // Live download progress (bytes) of the in-flight fetch. Present only while
@@ -112,25 +116,95 @@ function getOrCreateChain(shapeId: string): ShapeChain {
     lastGain: 0,
     lastAccessedAt: ++accessSeq,
     hasKeepalive: false,
+    retiring: [],
   };
   chains.set(shapeId, chain);
   return chain;
 }
 
+// Lock-screen Pause mutes THIS device only (it must not pause the room for
+// everyone). While set, playShape refuses to start anything, so the next GPS
+// tick's range-resume or a server PLAY can't silently undo the pause. Cleared by
+// lock-screen Play, or by this device sending a play request from the app.
+let lockScreenPaused = false;
+
+function handleLockScreenPause(): void {
+  lockScreenPaused = true;
+  for (const id of Array.from(chains.keys())) pauseShape(id);
+}
+
+function clearLockScreenPause(): void {
+  if (!lockScreenPaused) return;
+  lockScreenPaused = false;
+  resumeFromServerState();
+}
+
+/** Restart every in-range zone the server says is playing, at its server timeline. */
+function resumeFromServerState(): void {
+  for (const p of useGlobalStore.getState().playlists.values()) {
+    const pb = p.playbackState;
+    if (pb?.type !== "playing" || !pb.audioSource) continue;
+    if (isShapePlaying(p.id) || !isShapeInRange(p.id)) continue;
+    playShape(p.id, pb.audioSource, pb.trackPositionSeconds, pb.serverTimeToExecute, pb.playbackRate ?? 1);
+  }
+}
+
+backgroundKeepalive.setHandlers({ onPause: handleLockScreenPause, onPlay: clearLockScreenPause });
+onLocalPlayRequest(clearLockScreenPause);
+
 function acquireChainKeepalive(chain: ShapeChain): void {
   if (chain.hasKeepalive) return;
   chain.hasKeepalive = true;
-  backgroundKeepalive.acquire(() => {
-    for (const id of Array.from(chains.keys())) {
-      pauseShape(id);
-    }
-  });
+  backgroundKeepalive.acquire();
 }
 
 function releaseChainKeepalive(chain: ShapeChain): void {
   if (!chain.hasKeepalive) return;
   chain.hasKeepalive = false;
   backgroundKeepalive.release();
+}
+
+/** Playback that is on its way out: cut at a ctx time, or right now. */
+interface Retiring {
+  stopAt(ctxTime: number): void;
+  stop(): void;
+}
+
+function retiringBufferSource(source: AudioBufferSourceNode): Retiring {
+  return {
+    stopAt(ctxTime) {
+      source.onended = () => source.disconnect();
+      try {
+        source.stop(ctxTime);
+      } catch {
+        stopSource(source);
+      }
+    },
+    stop: () => stopSource(source),
+  };
+}
+
+/** Move whatever is sounding now (stream or buffer source) into `retiring`. */
+function retireCurrent(chain: ShapeChain): void {
+  if (chain.streamPlayer) chain.retiring.push(chain.streamPlayer);
+  chain.streamPlayer = undefined;
+  if (chain.sourceNode) chain.retiring.push(retiringBufferSource(chain.sourceNode));
+  chain.sourceNode = undefined;
+}
+
+/** Stop the active stream and everything still handing over, immediately. */
+function stopAllStreams(chain: ShapeChain): void {
+  chain.streamPlayer?.stop();
+  chain.streamPlayer = undefined;
+  for (const r of chain.retiring) r.stop();
+  chain.retiring = [];
+}
+
+/** Hand over at `ctxTime`: everything still sounding on this chain from before
+ *  stops at exactly that frame. */
+function retireAllAt(chain: ShapeChain, ctxTime: number): void {
+  for (const r of chain.retiring) r.stopAt(ctxTime);
+  chain.retiring = [];
 }
 
 function isChainReadyForUrl(chain: ShapeChain, url: string): boolean {
@@ -404,16 +478,16 @@ function playShape(
         stopSource(chain.sourceNode);
         chain.sourceNode = undefined;
       }
-      if (chain.streamPlayer) {
-        chain.streamPlayer.stop();
-        chain.streamPlayer = undefined;
-      }
+      stopAllStreams(chain);
       releaseChainKeepalive(chain);
     }
     chain.pendingPlay = { audioSource, trackTimeSeconds, targetServerTime, playbackRate };
     void loadAudioForShape(shapeId, audioSource);
     return;
   }
+
+  // Lock-screen Pause holds this device silent until the user resumes it.
+  if (lockScreenPaused) return;
 
   // NTP not synced yet (typical for a freshly-opened tab). Scheduling now would use
   // a stale offsetEstimate and land at the wrong wall time. Poll for sync, then re-fire.
@@ -479,14 +553,13 @@ function playShape(
 
   // ── Streaming path (#140: WebCodecs AudioDecoder + AudioWorklet ring buffer) ──
   if (chain.streamMeta && chain.url === audioSource) {
-    // Stop any previous whole-buffer source or prior stream on this shape.
-    if (chain.sourceNode) {
-      stopSource(chain.sourceNode);
-      chain.sourceNode = undefined;
-    }
-    if (chain.streamPlayer) {
-      chain.streamPlayer.stop();
-    }
+    // Reschedule (seek, SYNC_ZONES tempo change, restart): whatever is playing
+    // now keeps playing until the new stream's first sample, so the handover
+    // is gapless like the whole-buffer path's source.stop(startAt). The
+    // replacement only knows its real start once its first chunk is decoded
+    // (it may push the start later on a slow fetch), so the cut happens in
+    // onScheduled below, not here.
+    retireCurrent(chain);
 
     const player = new StreamingZonePlayer(ctx, chain.proximityGain);
     chain.streamPlayer = player;
@@ -511,6 +584,9 @@ function playShape(
       offsetSec: offset,
       playbackRate,
       loop: shouldLoopSingleTrack,
+      onScheduled: (ctxTime) => {
+        if (chain.streamPlayer === player) retireAllAt(chain, ctxTime);
+      },
       onStartAdjusted: (adjustedStartAt, adjustedOffset) => {
         if (chain.streamPlayer === player && chain.lastSchedule) {
           chain.lastSchedule = {
@@ -531,6 +607,9 @@ function playShape(
         : undefined,
       onRuntimeError: () => {
         if (chain.streamPlayer !== player) return;
+        // The replacement never became audible: cut anything still handing
+        // over now, the whole-buffer fallback will take its place.
+        retireAllAt(chain, ctx.currentTime);
         chain.streamPlayer = undefined;
         chain.streamMeta = undefined;
         chain.url = undefined;
@@ -545,10 +624,9 @@ function playShape(
 
   // ── Fallback whole-buffer path (#138: AudioBufferSourceNode) ──
   if (!chain.buffer) return;
-  if (chain.streamPlayer) {
-    chain.streamPlayer.stop();
-    chain.streamPlayer = undefined;
-  }
+  // Any stream on this chain hands over at the buffer source's start (below).
+  if (chain.streamPlayer) chain.retiring.push(chain.streamPlayer);
+  chain.streamPlayer = undefined;
 
   // Previous source (reschedules: track change, seek, SYNC_ZONES). Don't stop it
   // yet — it keeps playing until the new schedule's start moment so reschedules
@@ -567,9 +645,11 @@ function playShape(
   } catch (err) {
     console.error(`[mapAudio] failed to start shape ${shapeId}`, err);
     stopSource(oldSource); // new source failed — don't leave the old one orphaned
+    stopAllStreams(chain);
     releaseChainKeepalive(chain);
     return;
   }
+  retireAllAt(chain, startAt);
   // Hand over at the exact moment the new source begins (sample-accurate,
   // audio-thread timed) so reschedules/syncs are gapless.
   if (oldSource) {
@@ -648,7 +728,16 @@ function advanceZonePlaylist(shapeId: string): void {
   });
 }
 
-function pauseShape(shapeId: string): void {
+/**
+ * Stop a shape's local playback.
+ *
+ * `holdKeepalive`: for range-cull pauses (walked out of earshot while the zone
+ * is still playing for the room). Keeping the background keepalive held means
+ * a screen-off phone keeps its media-playback status between zones, so audio
+ * can resume when the listener walks back in. Server pauses, lock-screen
+ * pauses and unloads release it.
+ */
+function pauseShape(shapeId: string, opts?: { holdKeepalive?: boolean }): void {
   const chain = chains.get(shapeId);
   if (!chain) return;
   // Clear any pending play that's waiting on decode / NTP / autoplay-unlock.
@@ -671,11 +760,8 @@ function pauseShape(shapeId: string): void {
     stopSource(chain.sourceNode);
     chain.sourceNode = undefined;
   }
-  if (chain.streamPlayer) {
-    chain.streamPlayer.stop();
-    chain.streamPlayer = undefined;
-  }
-  releaseChainKeepalive(chain);
+  stopAllStreams(chain);
+  if (!opts?.holdKeepalive) releaseChainKeepalive(chain);
 }
 
 /**
@@ -758,6 +844,7 @@ function reset(): void {
   for (const handler of ctxWaiters.values()) ctx.removeEventListener("statechange", handler);
   ctxWaiters.clear();
   for (const shapeId of Array.from(chains.keys())) unloadShape(shapeId);
+  lockScreenPaused = false;
   backgroundKeepalive.reset();
 }
 

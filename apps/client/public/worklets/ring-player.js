@@ -10,6 +10,12 @@
 //     beat-matching (`playbackRate != 1`) in one zero-allocation pass.
 //  4. Sample-accurate scheduled start (`startCtxTime`): aligns the first output
 //     sample to an exact `AudioContext.currentTime` frame boundary.
+//  5. Timeline-preserving underruns: while starved, the cursor keeps its
+//     place on the shared timeline by accruing a debt of input frames that is
+//     skipped as soon as data arrives, so a network stall costs a gap but never
+//     leaves this device permanently behind the rest of the room.
+//  6. Sample-accurate scheduled stop (`stopAt`): a stream being replaced keeps
+//     playing until the exact frame its replacement starts (gapless reschedules).
 
 class RingPlayerProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -23,6 +29,9 @@ class RingPlayerProcessor extends AudioWorkletProcessor {
     this.outputFrames = 0;
     this.underruns = 0;
     this.lastReportedOutput = 0;
+    this.debtInputFrames = 0; // input frames owed to the timeline after a starve
+    this.starved = false;
+    this.stopCtxTime = 0; // 0 = no scheduled stop
 
     this.generation = 0;
     this.active = false;
@@ -48,6 +57,9 @@ class RingPlayerProcessor extends AudioWorkletProcessor {
         this.outputFrames = 0;
         this.underruns = 0;
         this.lastReportedOutput = 0;
+        this.debtInputFrames = 0;
+        this.starved = false;
+        this.stopCtxTime = 0;
         return;
       }
 
@@ -60,6 +72,15 @@ class RingPlayerProcessor extends AudioWorkletProcessor {
         this.started = false;
         this.eof = false;
         this.endedPosted = false;
+        this.debtInputFrames = 0;
+        this.starved = false;
+        this.stopCtxTime = 0;
+        return;
+      }
+
+      if (d.type === "stopAt") {
+        if (d.generation !== undefined && d.generation !== this.generation) return;
+        if (typeof d.ctxTime === "number" && d.ctxTime > 0) this.stopCtxTime = d.ctxTime;
         return;
       }
 
@@ -146,6 +167,21 @@ class RingPlayerProcessor extends AudioWorkletProcessor {
       return true;
     }
 
+    const step = (this.inputSampleRate / sampleRate) * this.playbackRate;
+
+    // Scheduled stop (gapless handover to a replacement stream): render up to
+    // the exact frame of stopCtxTime, then go silent for good.
+    let limit = n;
+    if (this.stopCtxTime > 0) {
+      const stopFrame = Math.round((this.stopCtxTime - currentTime) * sampleRate);
+      if (stopFrame <= 0) {
+        for (let c = 0; c < outCh; c++) out[c].fill(0);
+        this.active = false;
+        return true;
+      }
+      if (stopFrame < n) limit = stopFrame;
+    }
+
     // Exact sample-accurate start alignment on AudioContext.currentTime.
     let w = 0;
     if (!this.started) {
@@ -158,14 +194,27 @@ class RingPlayerProcessor extends AudioWorkletProcessor {
         const startFrame = Math.min(n, Math.max(0, Math.round((this.startCtxTime - currentTime) * sampleRate)));
         for (let c = 0; c < outCh; c++) out[c].fill(0, 0, startFrame);
         w = startFrame;
+      } else if (this.startCtxTime < currentTime) {
+        // Schedule arrived after its start moment: owe the elapsed input so
+        // the first audible sample still lands on the shared timeline.
+        this.debtInputFrames += (currentTime - this.startCtxTime) * sampleRate * step;
       }
       this.started = true;
     }
 
-    const step = (this.inputSampleRate / sampleRate) * this.playbackRate;
+    while (w < limit) {
+      // Pay off starvation debt before rendering anything.
+      if (this.debtInputFrames > 0 && this.head < this.q.length && this.queuedInputFrames > 0) {
+        const pay = Math.min(this.debtInputFrames, this.queuedInputFrames);
+        this._advanceInput(pay);
+        this.debtInputFrames -= pay;
+        if (this.debtInputFrames < 1e-6) this.debtInputFrames = 0;
+        continue;
+      }
 
-    while (w < n) {
-      if (this.head >= this.q.length) {
+      // Nothing renderable: queue empty, or only a float residue left while
+      // debt is still owed (render nothing until more data arrives).
+      if (this.head >= this.q.length || this.debtInputFrames > 0) {
         for (let c = 0; c < outCh; c++) out[c].fill(0, w);
         if (this.eof) {
           if (!this.endedPosted) {
@@ -174,17 +223,25 @@ class RingPlayerProcessor extends AudioWorkletProcessor {
             this.port.postMessage({ type: "ended", generation: this.generation });
           }
         } else {
-          this.underruns++;
-          this.port.postMessage({
-            type: "underrun",
-            generation: this.generation,
-            consumedInputFrames: this.consumedInputFrames,
-            underruns: this.underruns,
-            ctxTime: currentTime,
-          });
+          // Starved: keep the timeline moving so we rejoin in sync, and report
+          // once per stall (not once per 128-frame quantum).
+          this.debtInputFrames += (limit - w) * step;
+          if (!this.starved) {
+            this.starved = true;
+            this.underruns++;
+            this.port.postMessage({
+              type: "underrun",
+              generation: this.generation,
+              consumedInputFrames: this.consumedInputFrames,
+              underruns: this.underruns,
+              ctxTime: currentTime,
+            });
+          }
         }
+        w = limit;
         break;
       }
+      this.starved = false;
 
       const curBuf = this.q[this.head];
       const curLen = this.lens[this.head];
@@ -203,6 +260,12 @@ class RingPlayerProcessor extends AudioWorkletProcessor {
       w++;
       this.outputFrames++;
       this._advanceInput(step);
+    }
+
+    if (limit < n) {
+      // Reached the scheduled stop inside this quantum.
+      for (let c = 0; c < outCh; c++) out[c].fill(0, limit);
+      this.active = false;
     }
 
     // O(1) periodic telemetry (~every 0.5s of rendered output).
