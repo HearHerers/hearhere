@@ -9,6 +9,7 @@ import { audioContextManager } from "@/lib/audioContextManager";
 import { distanceToShapeEdgeMeters } from "@/lib/geo";
 import {
   MAX_CACHED_MAP_BUFFERS,
+  residentBufferBudget,
   selectNearbyPreloadShapes,
   selectShapesToEvict,
   shouldPlayZoneInRange,
@@ -112,14 +113,19 @@ function findBufferedByUrl(url: string): AudioBuffer | undefined {
 
 /**
  * Evict farthest / least-recently-used non-playing zone buffers so unique
- * decoded AudioBuffers in RAM stay within `MAX_CACHED_MAP_BUFFERS - reserveSlots`.
+ * decoded AudioBuffers stay within MAX_CACHED_MAP_BUFFERS once every decode
+ * already in flight lands, including `incomingUrl`, a decode about to start.
  * Gain nodes remain wired so re-entering an evicted zone cleanly re-fetches (#138).
  */
-function evictBuffers(opts: { reserveSlots?: number; protectShapeIds?: Set<string> } = {}): number {
+function evictBuffers(opts: { incomingUrl?: string; protectShapeIds?: Set<string> } = {}): number {
   const { ownPosition, shapes } = useMapStore.getState();
   const entries: CachedShapeEntry[] = [];
+  // A decode about to start counts like one in flight; if another zone is
+  // already decoding the same URL the two share one slot.
+  const inFlightUrls: string[] = opts.incomingUrl ? [opts.incomingUrl] : [];
 
   for (const [shapeId, chain] of chains.entries()) {
+    if (chain.bufferPromise && chain.requestedUrl) inFlightUrls.push(chain.requestedUrl);
     if (!chain.buffer || !chain.url) continue;
     const shape = shapes.get(shapeId);
     const distanceMeters = ownPosition && shape ? distanceToShapeEdgeMeters(ownPosition, shape) : Infinity;
@@ -134,7 +140,11 @@ function evictBuffers(opts: { reserveSlots?: number; protectShapeIds?: Set<strin
     });
   }
 
-  const maxUnique = Math.max(0, MAX_CACHED_MAP_BUFFERS - (opts.reserveSlots ?? 0));
+  const maxUnique = residentBufferBudget({
+    maxUniqueBuffers: MAX_CACHED_MAP_BUFFERS,
+    residentUrls: entries.map((e) => e.url),
+    inFlightUrls,
+  });
   const evictedIds = selectShapesToEvict(entries, maxUnique);
   if (evictedIds.length === 0) return 0;
 
@@ -202,7 +212,7 @@ async function loadAudioForShape(
   }
   const protectedIds = new Set(opts?.protectShapeIds);
   protectedIds.add(shapeId);
-  evictBuffers({ reserveSlots: 1, protectShapeIds: protectedIds });
+  evictBuffers({ incomingUrl: url, protectShapeIds: protectedIds });
 
   // One delayed retry absorbs transient download failures (flaky network,
   // storage hiccup); a second consecutive failure falls through to the catch
