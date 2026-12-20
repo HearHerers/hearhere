@@ -13,8 +13,9 @@ import { handleStats } from "@/routes/stats";
 import { handleGetPresignedURL, handleUploadComplete } from "@/routes/upload";
 import { handleWebSocketUpgrade } from "@/routes/websocket";
 import { handleClose, handleMessage, handleOpen } from "@/routes/websocketHandlers";
+import { parseAllowedOrigins, withCors } from "@/utils/cors";
 import { corsHeaders, errorResponse } from "@/utils/responses";
-import type { WSData } from "@/utils/websocket";
+import type { BunServer, WSData } from "@/utils/websocket";
 
 // Whether R2 (durable state) is configured. Computed once and reused for the
 // post-listen periodic backup.
@@ -59,62 +60,82 @@ if (getBeatgridIndex().size > 0) {
   }
 }
 
+// Credentialed CORS allowlist (see utils/cors.ts). Without it, browsers
+// reject the client's cookie-carrying API calls (uploads, room list, Discover).
+const corsAllowedOrigins = parseAllowedOrigins(process.env.CORS_ALLOWED_ORIGINS);
+if (corsAllowedOrigins.size === 0) {
+  console.warn(
+    "[cors] CORS_ALLOWED_ORIGINS is not set: browser uploads, /active-rooms and /discover will fail CORS " +
+      "from the web client. Set it to the client origin(s), e.g. https://beatsync.example.com"
+  );
+} else {
+  console.log(`[cors] credentialed origins: ${[...corsAllowedOrigins].join(", ")}`);
+}
+
+async function routeHttp(req: Request, server: BunServer): Promise<Response | undefined> {
+  const url = new URL(req.url);
+
+  // Handle CORS preflight requests
+  if (req.method === "OPTIONS") {
+    return new Response(null, { headers: corsHeaders });
+  }
+
+  try {
+    // Operator surface (fail-closed 404 without OPERATOR_SECRET; no CORS).
+    if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
+      return await handleAdmin(req, url, server);
+    }
+
+    // Demo mode: serve local audio files
+    if (IS_DEMO_MODE && url.pathname.startsWith("/audio/")) {
+      return handleServeAudio(url.pathname);
+    }
+
+    switch (url.pathname) {
+      case "/":
+        return handleRoot(req);
+
+      case "/ws":
+        return handleWebSocketUpgrade(req, server);
+
+      case "/upload/get-presigned-url":
+        if (IS_DEMO_MODE) return errorResponse("Uploads disabled in demo mode", 403);
+        return handleGetPresignedURL(req);
+
+      case "/upload/complete":
+        if (IS_DEMO_MODE) return errorResponse("Uploads disabled in demo mode", 403);
+        return handleUploadComplete(req, server);
+
+      case "/stats":
+        return handleStats();
+
+      case "/default":
+        return handleGetDefaultAudio(req);
+
+      case "/active-rooms":
+        return getActiveRooms(req);
+
+      case "/discover":
+        return handleDiscover(req);
+
+      default:
+        return errorResponse("Not found", 404);
+    }
+  } catch {
+    return errorResponse("Internal server error", 500);
+  }
+}
+
 // Bun.serve with WebSocket support
 const server = Bun.serve<WSData>({
   hostname: "0.0.0.0",
   port: Number(process.env.PORT) || 8080,
   async fetch(req, server) {
-    const url = new URL(req.url);
-
-    // Handle CORS preflight requests
-    if (req.method === "OPTIONS") {
-      return new Response(null, { headers: corsHeaders });
-    }
-
-    try {
-      // Operator surface (fail-closed 404 without OPERATOR_SECRET; no CORS).
-      if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
-        return await handleAdmin(req, url, server);
-      }
-
-      // Demo mode: serve local audio files
-      if (IS_DEMO_MODE && url.pathname.startsWith("/audio/")) {
-        return handleServeAudio(url.pathname);
-      }
-
-      switch (url.pathname) {
-        case "/":
-          return handleRoot(req);
-
-        case "/ws":
-          return handleWebSocketUpgrade(req, server);
-
-        case "/upload/get-presigned-url":
-          if (IS_DEMO_MODE) return errorResponse("Uploads disabled in demo mode", 403);
-          return handleGetPresignedURL(req);
-
-        case "/upload/complete":
-          if (IS_DEMO_MODE) return errorResponse("Uploads disabled in demo mode", 403);
-          return handleUploadComplete(req, server);
-
-        case "/stats":
-          return handleStats();
-
-        case "/default":
-          return handleGetDefaultAudio(req);
-
-        case "/active-rooms":
-          return getActiveRooms(req);
-
-        case "/discover":
-          return handleDiscover(req);
-
-        default:
-          return errorResponse("Not found", 404);
-      }
-    } catch {
-      return errorResponse("Internal server error", 500);
-    }
+    const res = await routeHttp(req, server);
+    // WebSocket upgrades return no Response; the operator surface stays CORS-free.
+    const { pathname } = new URL(req.url);
+    if (!res || pathname === "/admin" || pathname.startsWith("/admin/")) return res;
+    return withCors(req, res, corsAllowedOrigins);
   },
 
   websocket: {
