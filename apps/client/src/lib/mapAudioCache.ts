@@ -46,6 +46,34 @@ export function shouldPlayZoneInRange({
   return distanceMeters <= threshold;
 }
 
+/**
+ * How many unique decoded buffers may stay resident right now, so that once
+ * every decode already in flight lands (including one about to start, which
+ * the caller lists in `inFlightUrls`) the total stays within `maxUniqueBuffers`.
+ *
+ * A URL that is downloading/decoding but not yet resident will occupy a slot
+ * when it settles, so it counts against the budget now. Without this, N loads
+ * started together (Preload, Play All in a dense venue) each saw the same
+ * resident set, each freed a single slot, and peak RAM reached
+ * resident + N buffers before any post-decode cleanup ran.
+ */
+export function residentBufferBudget({
+  maxUniqueBuffers,
+  residentUrls,
+  inFlightUrls,
+}: {
+  maxUniqueBuffers: number;
+  residentUrls: Iterable<string>;
+  inFlightUrls: Iterable<string>;
+}): number {
+  const resident = new Set(residentUrls);
+  let pending = 0;
+  for (const url of new Set(inFlightUrls)) {
+    if (!resident.has(url)) pending++;
+  }
+  return Math.max(0, maxUniqueBuffers - pending);
+}
+
 export interface CachedShapeEntry {
   shapeId: string;
   url: string;

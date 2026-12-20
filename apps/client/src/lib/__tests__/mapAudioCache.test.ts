@@ -3,6 +3,7 @@ import {
   MAX_CACHED_MAP_BUFFERS,
   PLAY_ENTER_BUFFER_METERS,
   PLAY_EXIT_BUFFER_METERS,
+  residentBufferBudget,
   selectNearbyPreloadShapes,
   selectShapesToEvict,
   shouldPlayZoneInRange,
@@ -153,5 +154,52 @@ describe("selectNearbyPreloadShapes", () => {
     const result = selectNearbyPreloadShapes(candidates, 2);
     expect(result.targetZoneCount).toBe(3);
     expect(result.toStart.map((c) => c.shapeId)).toEqual(["z1", "z2", "z3"]);
+  });
+});
+
+describe("residentBufferBudget", () => {
+  test("in-flight URLs not yet resident each take a slot", () => {
+    expect(residentBufferBudget({ maxUniqueBuffers: 3, residentUrls: ["a", "b", "c"], inFlightUrls: [] })).toBe(3);
+    expect(residentBufferBudget({ maxUniqueBuffers: 3, residentUrls: ["a"], inFlightUrls: ["x"] })).toBe(2);
+    expect(residentBufferBudget({ maxUniqueBuffers: 3, residentUrls: [], inFlightUrls: ["x", "y"] })).toBe(1);
+  });
+
+  test("a URL in flight on two zones counts once", () => {
+    expect(residentBufferBudget({ maxUniqueBuffers: 3, residentUrls: [], inFlightUrls: ["x", "x"] })).toBe(2);
+  });
+
+  test("an in-flight URL that is already resident costs nothing extra", () => {
+    expect(residentBufferBudget({ maxUniqueBuffers: 3, residentUrls: ["x"], inFlightUrls: ["x"] })).toBe(3);
+  });
+
+  test("never negative", () => {
+    expect(residentBufferBudget({ maxUniqueBuffers: 3, residentUrls: [], inFlightUrls: ["w", "x", "y", "z"] })).toBe(0);
+  });
+
+  // Mirrors mapAudio.evictBuffers: each load evicts against the budget before
+  // its decode starts, and no decode settles until all loads have started
+  // (Preload / Play All). Peak = resident + in flight once they all land.
+  test("concurrent loads cannot push peak decoded buffers past the cap", () => {
+    let resident: CachedShapeEntry[] = ["far1", "far2", "far3"].map((url, i) => ({
+      shapeId: url,
+      url,
+      isProtected: false,
+      distanceMeters: 500 + i,
+      lastAccessedAt: i,
+    }));
+    const inFlight: string[] = [];
+    for (const incoming of ["near1", "near2", "near3"]) {
+      const budget = residentBufferBudget({
+        maxUniqueBuffers: MAX_CACHED_MAP_BUFFERS,
+        residentUrls: resident.map((e) => e.url),
+        inFlightUrls: [...inFlight, incoming],
+      });
+      const evicted = new Set(selectShapesToEvict(resident, budget));
+      resident = resident.filter((e) => !evicted.has(e.shapeId));
+      inFlight.push(incoming);
+    }
+    const peak = new Set([...resident.map((e) => e.url), ...inFlight]).size;
+    expect(peak).toBeLessThanOrEqual(MAX_CACHED_MAP_BUFFERS);
+    // The old fixed one-slot reserve let this reach 5 (2 resident + 3 decoding).
   });
 });
