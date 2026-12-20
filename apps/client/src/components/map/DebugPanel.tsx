@@ -43,6 +43,14 @@ export const DebugPanel = () => {
             >
               {s.isPlaying ? `▶ ${s.lastSchedule?.path}` : "❚❚"}
             </span>
+            {s.mode && (
+              <span className={s.mode === "stream" ? "text-emerald-400" : "text-neutral-500"}>
+                {" "}
+                · {s.mode}
+                {s.mode === "stream" && s.aheadSeconds !== undefined ? ` ${s.aheadSeconds.toFixed(1)}s` : ""}
+                {s.mode === "stream" && (s.underruns ?? 0) > 0 ? ` (${s.underruns}u)` : ""}
+              </span>
+            )}
             {s.bufferDuration !== undefined && (
               <span className="text-neutral-500"> · dur {s.bufferDuration.toFixed(2)}s</span>
             )}

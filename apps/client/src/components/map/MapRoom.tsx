@@ -56,6 +56,7 @@ import {
 import { motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { useDefaultLayout, useGroupRef, usePanelRef, type GroupImperativeHandle } from "react-resizable-panels";
+import { DebugPanel } from "./DebugPanel";
 import { EnsembleControls } from "./EnsembleControls";
 import { MapCanvas, useCanMutate } from "./MapCanvas";
 import { MapShapePanel } from "./MapShapePanel";
@@ -250,7 +251,9 @@ export const MapRoom = ({ roomId }: MapRoomProps) => {
       });
 
       if (!inRange && (locallyPlaying || pendingPlay)) {
-        mapAudio.pauseShape(shape.id);
+        // Hold the background keepalive: the zone is still playing for the
+        // room, and a screen-off phone needs its media status to resume on walk-in.
+        mapAudio.pauseShape(shape.id, { holdKeepalive: serverIsPlaying });
       } else if (inRange && serverIsPlaying && !locallyPlaying && serverPlayback) {
         // Pass the mirrored playbackRate: a beat-synced zone (SYNC_ZONES,
         // rate ≠ 1) must resume at its synced tempo — omitting it defaulted
@@ -369,6 +372,13 @@ export const MapRoom = ({ roomId }: MapRoomProps) => {
   // out of the effect body (avoids the set-state-in-effect lint); localStorage
   // is client-only so this can only run after mount anyway.
   const [showOnboarding, setShowOnboarding] = useState(false);
+  // Per-zone playback telemetry (drift, stream buffer, underruns) for field
+  // testing: append ?debug to the room URL. Read after mount (not during
+  // render) so server and client renders agree.
+  const [showDebug, setShowDebug] = useState(false);
+  useEffect(() => {
+    queueMicrotask(() => setShowDebug(new URLSearchParams(window.location.search).has("debug")));
+  }, []);
   useEffect(() => {
     queueMicrotask(() => setShowOnboarding(!hasSeenOnboarding(roomId)));
   }, [roomId]);
@@ -419,6 +429,7 @@ export const MapRoom = ({ roomId }: MapRoomProps) => {
 
           {/* Bottom: ensemble play/pause for the whole installation. */}
           <div className="flex-shrink-0 border-t border-neutral-800/50 bg-neutral-900/40 px-4 py-3 backdrop-blur">
+            {showDebug && <DebugPanel />}
             <EnsembleControls />
           </div>
         </motion.div>
