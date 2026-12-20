@@ -17,7 +17,9 @@ import {
   type Mp3TrackMeta,
 } from "@/lib/mp3Parser";
 
-const WORKLET_URL = "/worklets/ring-player.js";
+// Content-versioned (see next.config.ts) so a cached worklet from an older
+// deploy is never paired with newer main-thread code.
+const WORKLET_URL = `/worklets/ring-player.js?v=${process.env.NEXT_PUBLIC_RING_PLAYER_VERSION ?? "dev"}`;
 const PROBE_BYTES = 16 * 1024; // 16 KB header probe
 const FETCH_CHUNK_BYTES = 64 * 1024; // 64 KB (~1.6s @ 320 kbps)
 const AHEAD_TARGET_S = 10; // ~3.8 MB stereo float32 per active zone
